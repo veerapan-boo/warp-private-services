@@ -1,0 +1,132 @@
+# Caddyfile — the whole access model lives in this file.
+#
+# Nothing else makes these services private: no firewall rule, no auth layer in
+# front of them. They are private because the proxy answers on a private address
+# and their DNS records point at it. Understand that before changing a `bind`.
+
+{
+	admin 127.0.0.1:2019
+}
+
+# ═══════════════════════════════════════════════════════════════════
+#  PRIVATE — reachable from the private network, and nowhere else
+#
+#    <MESH_VPN_IP>  the old mesh-VPN address, on its way out
+#    192.0.2.1      a loopback alias created by proxy-launcher.sh, advertised
+#                   into Cloudflare's routing table and reached by devices
+#                   running WARP enrolled in the Zero Trust team
+#
+#  Binding both means the DNS record is the only thing deciding which path is
+#  live, so the cutover is one record change and the rollback is the same change
+#  back. Drop the old address once the new one has been trusted for a while.
+#
+#  Why TEST-NET-1 and not 10.x: WARP's Split Tunnel defaults to Exclude mode and
+#  that list ships with every RFC1918 range plus the CGNAT range. A normal
+#  private address is excluded from the tunnel out of the box, and neither the
+#  client nor the connector logs anything when that happens — it just never
+#  arrives. 192.0.2.0/24 is reserved for documentation, so it is excluded by
+#  nothing and can never collide with a real destination.
+# ═══════════════════════════════════════════════════════════════════
+
+(private_tls) {
+	# DNS-01. No inbound port is involved, so a publicly-trusted certificate is
+	# issued for a name that resolves to an address nobody outside can route to.
+	tls {
+		dns cloudflare {env.CLOUDFLARE_API_TOKEN}
+		resolvers 1.1.1.1
+	}
+}
+
+app.example.com {
+	bind <MESH_VPN_IP> 192.0.2.1
+	reverse_proxy 127.0.0.1:4000
+	import private_tls
+}
+
+metrics.example.com {
+	bind <MESH_VPN_IP> 192.0.2.1
+	reverse_proxy 127.0.0.1:3000
+	import private_tls
+}
+
+internal.example.com {
+	bind <MESH_VPN_IP> 192.0.2.1
+	reverse_proxy 127.0.0.1:8080
+	import private_tls
+}
+
+# A raw HTTP port, no hostname. Both addresses are spelled out as site labels,
+# not only in `bind`: this block matches on the Host header, and a request
+# arriving at 192.0.2.1 carries that as its Host. Adding the listener without
+# the label would accept the connection and then 404 it.
+http://<MESH_VPN_IP>:9000, http://192.0.2.1:9000 {
+	bind <MESH_VPN_IP> 192.0.2.1
+	reverse_proxy 127.0.0.1:9000
+}
+
+# ═══════════════════════════════════════════════════════════════════
+#  PUBLIC — fronted by Cloudflare Tunnel, which terminates TLS at the edge and
+#  forwards here over loopback preserving the Host header. One origin port is
+#  enough; this file separates the names.
+# ═══════════════════════════════════════════════════════════════════
+
+# An API for machines that cannot run a VPN client.
+#
+# Public exposure means Certificate Transparency logs publish this hostname, so
+# scanners WILL find it. Only credentialed requests to the API path are proxied;
+# everything else gets a silent 404 — including "/", which would otherwise leak
+# the server banner and its endpoint list.
+http://api.example.com:8081 {
+	bind 127.0.0.1
+
+	route {
+		@nocred {
+			not header Authorization *
+			not header X-Api-Key *
+		}
+		respond @nocred 404
+
+		@notapi not path /v1/*
+		respond @notapi 404
+
+		reverse_proxy 127.0.0.1:8080
+	}
+
+	log {
+		format json
+	}
+}
+
+# Write-only ingest for a server that pushes data in — a log shipper, a metrics
+# agent, a backup client. It authenticates with a Cloudflare Access service
+# token rather than joining the private network: installing a VPN client on a
+# box running production work risks its whole network stack to keep one stream
+# flowing.
+#
+# Two layers. Access validates the token at the edge and never forwards a
+# request that fails it. This gate is what holds if the Access policy is ever
+# deleted or misconfigured — and either way only the write path is reachable,
+# so the query and admin APIs stay off the internet entirely.
+http://logs.example.com:8081 {
+	bind 127.0.0.1
+
+	route {
+		# Access adds Cf-Access-Jwt-Assertion once it has authenticated the
+		# caller, and forwards the client's own CF-Access-Client-Id. Neither
+		# present means the request did not come through Access.
+		@unauth {
+			not header Cf-Access-Jwt-Assertion *
+			not header CF-Access-Client-Id *
+		}
+		respond @unauth 404
+
+		@notwrite not path /api/v1/push
+		respond @notwrite 404
+
+		reverse_proxy 127.0.0.1:3100
+	}
+
+	log {
+		format json
+	}
+}

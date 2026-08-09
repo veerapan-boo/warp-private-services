@@ -1,0 +1,40 @@
+# A machine client authenticating with a Cloudflare Access service token.
+#
+# Shown as a Promtail/Grafana Alloy client block, but the shape is the same for
+# anything that can set two request headers: a metrics remote_write, a backup
+# agent, a webhook sender, curl in a cron job.
+#
+# Why this and not a VPN client on the sending host: that box runs production
+# work. A second VPN client there takes over its DNS and routing to keep one
+# stream flowing — a bad trade. Two headers cost nothing and cannot break the
+# host's networking.
+
+clients:
+  # Old path, over the mesh VPN. Keep it during the migration: most shippers
+  # send to each client independently, so one being unreachable does not block
+  # the other, and a receiver that de-duplicates identical entries will not
+  # store anything twice. Remove this line once the new path is proven.
+  - url: http://<MESH_VPN_IP>:3100/loki/api/v1/push
+
+  # New path. Public hostname, TLS terminated by Cloudflare, Access rejecting
+  # anything without a valid token before it ever reaches the tunnel.
+  - url: https://logs.example.com/api/v1/push
+    headers:
+      CF-Access-Client-Id: <SERVICE_TOKEN_CLIENT_ID>
+      CF-Access-Client-Secret: <SERVICE_TOKEN_SECRET>
+
+# ── Two warnings ─────────────────────────────────────────────────────────────
+#
+# 1. Fill these in ON the sending host, not in version control. The secret is
+#    shown once when the token is created. `chmod 600` the file afterwards —
+#    config files usually land 644 and this one now holds a credential.
+#
+# 2. Do NOT reach for an "expand environment variables in config" flag to avoid
+#    writing the secret into this file. That expansion runs over the raw file
+#    text before the YAML is parsed, so every literal `$` in the file is fair
+#    game — including regex end-anchors like `\.log$`, which are silently
+#    rewritten into something that matches nothing. The tidier-looking option
+#    breaks log collection in a way no error message mentions.
+#
+#    If you must keep the secret out of the file, template it in at deploy time
+#    and write the finished file to disk. Same result, no textual surprise.

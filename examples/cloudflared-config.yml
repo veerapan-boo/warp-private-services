@@ -1,0 +1,47 @@
+# cloudflared — locally-managed tunnel.
+#
+# "Locally managed" means the ingress rules below are the truth and the
+# dashboard shows this tunnel read-only. That is a deliberate choice: the
+# configuration lives in version control, not in a console. It also means the
+# dashboard will refuse to add private-network routes for it — see
+# docs/troubleshooting.md, which is not the drawback it first appears to be.
+
+tunnel: <TUNNEL_ID>
+credentials-file: /etc/cloudflared/<TUNNEL_ID>.json
+
+# QUIC first by default. Force http2 on a connection whose ISP throttles or
+# blocks UDP — it is steadier, at some cost in latency.
+protocol: http2
+
+# NOTE — private network routing is NOT switched on from this file.
+#
+# Recent cloudflared dropped `warp-routing.enabled` from its schema; the only
+# keys left in WarpRoutingConfig are timeouts, and writing `enabled: true` here
+# earns an "unused keys detected" warning and nothing else. What turns private
+# routing on is the entry in the account routing table, added over the API. If
+# private traffic is not arriving, check the routing table and the WARP Split
+# Tunnel rules — not this file.
+#
+# Verify after every edit:
+#   cloudflared --config <this file> tunnel ingress validate
+#   cloudflared --config <this file> tunnel ingress rule https://api.example.com/v1/x
+
+ingress:
+  # SSH over the tunnel. Reached with `cloudflared access ssh` or a ProxyCommand
+  # on the client; there is still no inbound port on this host.
+  - hostname: ssh.example.com
+    service: ssh://localhost:22
+
+  # Public API. The 404-unless-credentialed gate lives in the reverse proxy, not
+  # here — do not bypass it by pointing this straight at the application port.
+  - hostname: api.example.com
+    service: http://localhost:8081
+
+  # Ingest endpoint for a machine client, guarded by an Access service token at
+  # the edge and by the proxy behind it.
+  - hostname: logs.example.com
+    service: http://localhost:8081
+
+  # Mandatory catch-all, and it must be last. Anything not matched above is
+  # refused rather than passed to a default origin.
+  - service: http_status:404
